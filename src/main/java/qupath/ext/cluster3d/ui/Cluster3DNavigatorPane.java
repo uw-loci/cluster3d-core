@@ -162,6 +162,9 @@ public class Cluster3DNavigatorPane extends BorderPane {
     private List<ProjectImageEntry<BufferedImage>> selectedEntries;
     private boolean suppressModeEvents = false;
     private long previewToken = 0;
+
+    /** Counts detection reads, so a read overtaken by a newer one is dropped. */
+    private final BackgroundJob.Generation readGeneration = new BackgroundJob.Generation();
     // Host-embed mode (e.g. a QP-CAT tab): the host fixes the image scope, so the
     // pane never prompts and never reads the persisted mode pref. See initializeForHost.
     private boolean hostMode = false;
@@ -964,6 +967,9 @@ public class Cluster3DNavigatorPane extends BorderPane {
 
     /** Read (off-thread) then rebuild the cloud for the current mode. */
     public void reload() {
+        // A read still running belongs to what was shown before this call.
+        readGeneration.next();
+        setBusy(false, "");
         title.set("Cluster 3D Navigator - " + currentImageName());
         // Stale from a prior dataset until buildAndShow re-evaluates it.
         twoOfThreeWarn.setVisible(false);
@@ -1033,29 +1039,29 @@ public class Cluster3DNavigatorPane extends BorderPane {
 
         setBusy(true, pm ? "Reading detections across selected images..." : "Reading detections...");
         cloudView.setEmptyMessage(null);
-        Thread t = new Thread(
-                () -> {
-                    DetectionReader.ReadResult result;
-                    try {
-                        if (pm) {
-                            result = DetectionReader.readEntries(
-                                    selEntries, msg -> Platform.runLater(() -> busyLabel.setText(msg)), opts, imgData);
-                        } else {
-                            result = DetectionReader.readImage(imgData, fImageId, fImageName, opts);
-                        }
-                    } catch (Exception e) {
-                        logger.error("Detection read failed", e);
-                        result = new DetectionReader.ReadResult(List.of(), List.of(), true);
-                    }
-                    final DetectionReader.ReadResult fr = result;
-                    Platform.runLater(() -> {
-                        setBusy(false, "");
-                        onReadComplete(fr);
-                    });
-                },
-                "cluster3d-read");
-        t.setDaemon(true);
-        t.start();
+        // Only the newest read reaches the pane: one started before an image switch is dropped.
+        BackgroundJob.<DetectionReader.ReadResult>startWithResult(
+                "cluster3d-read",
+                logger,
+                readGeneration,
+                () -> pm
+                        ? DetectionReader.readEntries(
+                                selEntries,
+                                msg -> Platform.runLater(() -> {
+                                    if (busyBox.isVisible()) {
+                                        busyLabel.setText(msg);
+                                    }
+                                }),
+                                opts,
+                                imgData)
+                        : DetectionReader.readImage(imgData, fImageId, fImageName, opts),
+                (outcome, result) -> {
+                    setBusy(false, "");
+                    onReadComplete(
+                            outcome.isOk() && result != null
+                                    ? result
+                                    : new DetectionReader.ReadResult(List.of(), List.of(), true));
+                });
     }
 
     private void onReadComplete(DetectionReader.ReadResult result) {
@@ -1125,6 +1131,8 @@ public class Cluster3DNavigatorPane extends BorderPane {
 
     /** Clear the Cell preview and disable "Update from viewer" (indices are stale after a rebuild). */
     private void resetPreview() {
+        // A crop still being read belongs to the cell that was shown before.
+        previewToken++;
         lastPreviewIndex = -1;
         updateFromViewerButton.setDisable(true);
         previewView.setImage(null);
@@ -1361,7 +1369,7 @@ public class Cluster3DNavigatorPane extends BorderPane {
                     BufferedImage crop = cropService.readCrop(ref, scale, previewChannels(index));
                     Image fx = crop != null ? SwingFXUtils.toFXImage(crop, null) : null;
                     Platform.runLater(() -> {
-                        if (token != previewToken) {
+                        if (token != previewToken || data == null) {
                             return;
                         }
                         if (fx != null) {
@@ -1398,6 +1406,8 @@ public class Cluster3DNavigatorPane extends BorderPane {
         logger.info("Disposing Cluster 3D Navigator pane; removing listeners and releasing crop servers");
         qupath.imageDataProperty().removeListener(imageListener);
         qupath.projectProperty().removeListener(projectListener);
+        readGeneration.next();
+        previewToken++;
         cloudView.clearImageCache();
         cloudView.shutdown();
         try {
